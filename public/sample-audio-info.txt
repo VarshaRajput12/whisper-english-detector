@@ -1,0 +1,37 @@
+Sample Audio Files for Testing Whisper Diarization Web
+========================================================
+
+You can use these free resources to get test audio files:
+
+1. LibriVox (Free Public Domain Audiobooks)
+   https://librivox.org/
+   - Download short audiobook clips
+   - Multiple speakers available
+
+2. Common Voice by Mozilla
+   https://commonvoice.mozilla.org/
+   - Free speech dataset
+   - Multiple languages
+
+3. Free Spoken Digit Dataset
+   https://github.com/Jakobovski/free-spoken-digit-dataset
+   - Simple test audio files
+
+4. VoxPopuli
+   https://github.com/facebookresearch/voxpopuli
+   - European Parliament recordings
+
+5. Record Your Own
+   - Use Windows Voice Recorder
+   - Record a conversation
+   - Save as WAV or MP3
+
+Quick Test Audio (Right-click and download):
+- https://www2.cs.uic.edu/~i101/SoundFiles/BabyElephantWalk60.wav
+- https://www2.cs.uic.edu/~i101/SoundFiles/taunt.wav
+
+Recommended Format:
+- WAV or MP3
+- Mono or Stereo
+- Sample rate: 16kHz or higher
+- Duration: 30 seconds to 5 minutes for initial testing
