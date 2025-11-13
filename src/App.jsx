@@ -18,7 +18,7 @@ function App() {
 
     workerRef.current.onmessage = (e) => {
       const { type, data } = e.data
-      console.log('[App] Received message from worker:', type, data)
+      // console.log('[App] Received message from worker:', type, data)
 
       switch (type) {
         case 'loading':
@@ -301,23 +301,14 @@ function App() {
         {isLoading && (
           <div className="status">
             <div className="loader"></div>
-            <p>Loading models... {progress?.text || ''}</p>
-            {progress?.progress && (
-              <div className="progress-bar">
-                <div 
-                  className="progress-fill" 
-                  style={{ width: `${progress.progress}%` }}
-                ></div>
-              </div>
-            )}
+            <p>{progress || 'Loading models...'}</p>
           </div>
         )}
 
         {isProcessing && !isLoading && (
           <div className="status">
             <div className="loader"></div>
-            <p>Transcribing audio...</p>
-            {progress?.text && <p className="progress-text">{progress.text}</p>}
+            <p>{progress || 'Processing...'}</p>
           </div>
         )}
 

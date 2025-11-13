@@ -7,12 +7,14 @@ let transcriber = null;
 
 async function loadModel() {
   if (!transcriber) {
+    console.log("[Worker] Loading model: Xenova/whisper-small.en");
     self.postMessage({ type: "loading", data: "Loading Whisper model..." });
     transcriber = await pipeline(
       "automatic-speech-recognition",
-      "Xenova/whisper-base.en",
+      "Xenova/whisper-small.en",
       { quantized: true }
     );
+    console.log("[Worker] Model loaded successfully: whisper-small.en");
     self.postMessage({ type: "loaded", data: "Model loaded" });
   }
   return transcriber;
@@ -28,16 +30,16 @@ function extractFeatures(audioData, startTime, endTime) {
     Math.min(endSample, audioData.length)
   );
 
-  if (segment.length < 800) return null;
+  if (segment.length < 1600) return null;
 
-  // 1. Energy (RMS)
+  // Calculate RMS energy
   let energy = 0;
   for (let i = 0; i < segment.length; i++) {
     energy += segment[i] * segment[i];
   }
   energy = Math.sqrt(energy / segment.length);
 
-  // 2. Zero Crossing Rate
+  // Zero crossing rate
   let zcr = 0;
   for (let i = 1; i < segment.length; i++) {
     if (
@@ -47,13 +49,13 @@ function extractFeatures(audioData, startTime, endTime) {
       zcr++;
     }
   }
-  zcr /= segment.length;
+  zcr = zcr / segment.length;
 
-  // 3. Pitch estimation
+  // Simplified pitch detection using autocorrelation
   let pitch = 0;
-  let maxCorr = -1;
   const minLag = Math.floor(sampleRate / 400);
   const maxLag = Math.floor(sampleRate / 80);
+  let maxCorr = 0;
 
   for (let lag = minLag; lag < Math.min(maxLag, segment.length / 2); lag++) {
     let corr = 0;
@@ -66,41 +68,67 @@ function extractFeatures(audioData, startTime, endTime) {
     }
   }
 
-  // 4. Spectral centroid
-  let centroid = 0;
-  let totalWeight = 0;
-  for (let i = 0; i < Math.min(segment.length, 4000); i++) {
-    const weight = Math.abs(segment[i]);
-    centroid += i * weight;
-    totalWeight += weight;
-  }
-  centroid =
-    totalWeight > 0
-      ? (centroid / totalWeight) * (sampleRate / segment.length)
-      : 0;
+  // Calculate spectral features (frequency distribution)
+  const numBands = 5;
+  const bandSize = Math.floor(segment.length / numBands);
+  const bandEnergies = [];
 
-  return { energy, zcr, pitch, centroid };
+  for (let b = 0; b < numBands; b++) {
+    let bandEnergy = 0;
+    const start = b * bandSize;
+    const end = Math.min(start + bandSize, segment.length);
+    for (let i = start; i < end; i++) {
+      bandEnergy += Math.abs(segment[i]);
+    }
+    bandEnergies.push(bandEnergy / (end - start));
+  }
+
+  return { energy, zcr, pitch, bandEnergies };
 }
 
 // Calculate similarity between two feature sets
 function calculateSimilarity(f1, f2) {
-  if (!f1 || !f2 || f1.pitch === 0 || f2.pitch === 0) return 0;
+  if (!f1 || !f2) return 0;
 
-  const pitchDiff = Math.abs(f1.pitch - f2.pitch);
-  const pitchSim = Math.max(0, 1 - pitchDiff / 80);
+  let similarity = 0;
+  let totalWeight = 0;
 
-  const energyRatio =
-    Math.min(f1.energy, f2.energy) / Math.max(f1.energy, f2.energy);
+  // Pitch similarity (most important for speaker identity)
+  if (f1.pitch > 0 && f2.pitch > 0) {
+    const pitchRatio =
+      Math.min(f1.pitch, f2.pitch) / Math.max(f1.pitch, f2.pitch);
+    const pitchDiff = Math.abs(f1.pitch - f2.pitch);
+    // Use both ratio and absolute difference
+    const pitchSim = pitchRatio * Math.exp(-pitchDiff / 50);
+    similarity += pitchSim * 0.35;
+    totalWeight += 0.35;
+  }
 
+  // Energy similarity (log scale)
+  const energyDiff = Math.abs(f1.energy - f2.energy);
+  const energySim = Math.exp(-energyDiff / 2);
+  similarity += energySim * 0.15;
+  totalWeight += 0.15;
+
+  // ZCR similarity
   const zcrDiff = Math.abs(f1.zcr - f2.zcr);
-  const zcrSim = Math.max(0, 1 - zcrDiff * 1000);
+  const zcrSim = Math.exp(-zcrDiff * 200);
+  similarity += zcrSim * 0.15;
+  totalWeight += 0.15;
 
-  const centroidDiff = Math.abs(f1.centroid - f2.centroid);
-  const centroidSim = Math.max(0, 1 - centroidDiff / 1000);
+  // Band energies similarity (formant-like features)
+  if (f1.bandEnergies && f2.bandEnergies) {
+    let bandSim = 0;
+    for (let i = 0; i < f1.bandEnergies.length; i++) {
+      const diff = Math.abs(f1.bandEnergies[i] - f2.bandEnergies[i]);
+      bandSim += Math.exp(-diff / 0.02);
+    }
+    bandSim /= f1.bandEnergies.length;
+    similarity += bandSim * 0.35;
+    totalWeight += 0.35;
+  }
 
-  return (
-    pitchSim * 0.5 + energyRatio * 0.2 + zcrSim * 0.15 + centroidSim * 0.15
-  );
+  return totalWeight > 0 ? similarity / totalWeight : 0;
 }
 
 // Detect speakers using advanced clustering
@@ -110,35 +138,69 @@ function detectSpeakers(chunks, audioData) {
   console.log(`[Worker] Analyzing ${chunks.length} words`);
 
   const phrases = [];
-  const PHRASE_SIZE = 6;
+  const MIN_PHRASE_DURATION = 0.5; // seconds
+  const MAX_PHRASE_DURATION = 3.0; // seconds
 
-  for (let i = 0; i < chunks.length; i += PHRASE_SIZE) {
-    const phraseWords = chunks.slice(
-      i,
-      Math.min(i + PHRASE_SIZE, chunks.length)
-    );
-    if (phraseWords.length === 0) continue;
+  // Create phrases with adaptive sizing based on pauses
+  let currentPhrase = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const word = chunks[i];
+    if (!word.timestamp || word.timestamp.length < 2) continue;
 
-    const startTime = phraseWords[0].timestamp[0];
-    const endTime = phraseWords[phraseWords.length - 1].timestamp[1];
+    currentPhrase.push(word);
 
-    const features = extractFeatures(audioData, startTime, endTime);
-    if (!features || features.pitch === 0) continue;
+    // Check if we should end the phrase
+    const phraseDuration = word.timestamp[1] - currentPhrase[0].timestamp[0];
+    const nextWordGap =
+      i < chunks.length - 1 && chunks[i + 1].timestamp
+        ? chunks[i + 1].timestamp[0] - word.timestamp[1]
+        : 0;
 
-    phrases.push({
-      words: phraseWords,
-      startTime,
-      endTime,
-      features,
-      speaker: -1,
-    });
+    // End phrase if: duration is sufficient AND (gap is large OR max duration reached OR last word)
+    if (
+      phraseDuration >= MIN_PHRASE_DURATION &&
+      (nextWordGap > 0.3 ||
+        phraseDuration >= MAX_PHRASE_DURATION ||
+        i === chunks.length - 1)
+    ) {
+      const startTime = currentPhrase[0].timestamp[0];
+      const endTime = currentPhrase[currentPhrase.length - 1].timestamp[1];
+      const features = extractFeatures(audioData, startTime, endTime);
+
+      if (features) {
+        phrases.push({
+          words: currentPhrase,
+          startTime,
+          endTime,
+          features,
+          speaker: -1,
+        });
+      }
+      currentPhrase = [];
+    }
   }
 
-  console.log(`[Worker] Created ${phrases.length} phrases`);
+  // console.log(`[Worker] Created ${phrases.length} phrases`);
+
+  // Log phrase features for debugging
+  // if (phrases.length > 0) {
+  //   // console.log("[Worker] Sample phrase features:");
+  //   for (let i = 0; i < Math.min(5, phrases.length); i++) {
+  //     console.log(
+  //       `  Phrase ${i}: Pitch=${phrases[i].features.pitch.toFixed(
+  //         1
+  //       )}Hz, Energy=${phrases[i].features.energy.toFixed(2)}, ZCR=${phrases[
+  //         i
+  //       ].features.zcr.toFixed(4)}`
+  //     );
+  //   }
+  // }
 
   const speakers = [];
-  const SIMILARITY_THRESHOLD = 0.65;
+  const SIMILARITY_THRESHOLD = 0.3; // Very aggressive threshold
+  const MIN_PITCH_DIFF = 20; // Minimum Hz to force different speaker
 
+  // First pass: assign phrases to speakers
   for (const phrase of phrases) {
     let bestSpeaker = -1;
     let bestSimilarity = SIMILARITY_THRESHOLD;
@@ -148,28 +210,64 @@ function detectSpeakers(chunks, audioData) {
         phrase.features,
         speakers[s].avgFeatures
       );
+      // console.log(
+      //   `[Worker] Comparing phrase (Pitch=${phrase.features.pitch.toFixed(
+      //     1
+      //   )}Hz) to Speaker ${s} (Pitch=${speakers[s].avgFeatures.pitch.toFixed(
+      //     1
+      //   )}Hz): similarity=${similarity.toFixed(3)}`
+      // );
       if (similarity > bestSimilarity) {
         bestSimilarity = similarity;
         bestSpeaker = s;
       }
     }
 
+    // Force new speaker if pitch is significantly different
+    if (
+      phrase.features.pitch > 0 &&
+      bestSpeaker !== -1 &&
+      speakers[bestSpeaker].avgFeatures.pitch > 0
+    ) {
+      const pitchDiff = Math.abs(
+        phrase.features.pitch - speakers[bestSpeaker].avgFeatures.pitch
+      );
+
+      // Force different speaker if pitch differs by more than MIN_PITCH_DIFF
+      if (pitchDiff > MIN_PITCH_DIFF) {
+        // console.log(
+        //   `[Worker] Pitch diff too large (${pitchDiff.toFixed(
+        //     1
+        //   )}Hz), forcing new speaker`
+        // );
+        bestSpeaker = -1;
+      }
+    }
+
     if (bestSpeaker === -1) {
+      // Create new speaker
       phrase.speaker = speakers.length;
       speakers.push({
         id: speakers.length,
         avgFeatures: { ...phrase.features },
+        phrases: [phrase],
         count: 1,
       });
-      console.log(
-        `[Worker] Speaker ${
-          phrase.speaker
-        } - Pitch: ${phrase.features.pitch.toFixed(1)}Hz`
-      );
+      // console.log(
+      //   `[Worker] ✓ New Speaker ${
+      //     phrase.speaker
+      //   } - Pitch: ${phrase.features.pitch.toFixed(
+      //     1
+      //   )}Hz, Energy: ${phrase.features.energy.toFixed(3)}`
+      // );
     } else {
+      // Assign to existing speaker
       phrase.speaker = bestSpeaker;
       const speaker = speakers[bestSpeaker];
-      const alpha = 1 / (speaker.count + 1);
+      speaker.phrases.push(phrase);
+
+      // Update running average with lower learning rate for stability
+      const alpha = 0.15;
       speaker.avgFeatures.pitch =
         speaker.avgFeatures.pitch * (1 - alpha) + phrase.features.pitch * alpha;
       speaker.avgFeatures.energy =
@@ -177,9 +275,15 @@ function detectSpeakers(chunks, audioData) {
         phrase.features.energy * alpha;
       speaker.avgFeatures.zcr =
         speaker.avgFeatures.zcr * (1 - alpha) + phrase.features.zcr * alpha;
-      speaker.avgFeatures.centroid =
-        speaker.avgFeatures.centroid * (1 - alpha) +
-        phrase.features.centroid * alpha;
+
+      if (speaker.avgFeatures.bandEnergies && phrase.features.bandEnergies) {
+        for (let i = 0; i < speaker.avgFeatures.bandEnergies.length; i++) {
+          speaker.avgFeatures.bandEnergies[i] =
+            speaker.avgFeatures.bandEnergies[i] * (1 - alpha) +
+            phrase.features.bandEnergies[i] * alpha;
+        }
+      }
+
       speaker.count++;
     }
   }
@@ -206,7 +310,7 @@ async function transcribe(audioData) {
     const model = await loadModel();
 
     self.postMessage({ type: "progress", data: "Transcribing audio..." });
-    console.log(`[Worker] Processing ${audioData.length} samples`);
+    // console.log(`[Worker] Processing ${audioData.length} samples`);
 
     const output = await model(audioData, {
       return_timestamps: "word",
@@ -246,5 +350,7 @@ self.addEventListener("message", async (event) => {
     const audioData = new Float32Array(audio);
     console.log(`[Worker] Received audio: ${audioData.length} samples`);
     await transcribe(audioData);
+  } else if (type === "load") {
+    await loadModel();
   }
 });
